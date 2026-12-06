@@ -1,0 +1,55 @@
+x-app: &app
+  build: .
+  image: surpluss-webhooks:local
+  init: true
+  environment: &env
+    DATABASE_URL: postgres://webhooks:webhooks@db:5432/webhooks
+    MAX_ATTEMPTS: ${MAX_ATTEMPTS:-4}
+  depends_on:
+    migrate:
+      condition: service_completed_successfully
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: webhooks
+      POSTGRES_PASSWORD: webhooks
+      POSTGRES_DB: webhooks
+    volumes:
+      - orders:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U webhooks"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+  migrate:
+    <<: *app
+    command: ["npm","run","migrate"]
+    depends_on:
+      db:
+        condition: service_healthy
+  api:
+    <<: *app
+    command: ["npm","run","api"]
+    ports: ["4000:4000"]
+  worker-a:
+    <<: *app
+    command: ["npm","run","worker"]
+    environment:
+      <<: *env
+      WORKER_ID: worker-a
+  worker-b:
+    <<: *app
+    command: ["npm","run","worker"]
+    environment:
+      <<: *env
+      WORKER_ID: worker-b
+  web:
+    <<: *app
+    command: ["npm","run","web"]
+    environment:
+      API_URL: http://api:4000
+    ports: ["3000:3000"]
+volumes:
+  orders:
