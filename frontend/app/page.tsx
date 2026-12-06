@@ -8,7 +8,18 @@ export const dynamic = 'force-dynamic';
 
 type SearchParams = { status?: string; search?: string; before?: string };
 
-const time = (iso: string): string => iso.slice(11, 23);
+// The database stores every timestamp in UTC. The operations team is in
+// India, so the page shows them in IST (Asia/Kolkata). The zone is given
+// explicitly, so the output is the same wherever the server runs.
+const IST_TIME = new Intl.DateTimeFormat('en-GB', {
+  timeZone: 'Asia/Kolkata',
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+  fractionalSecondDigits: 3,
+  hour12: false,
+});
+const time = (iso: string): string => IST_TIME.format(new Date(iso));
 
 function duration(attempt: Attempt, now: number): string {
   const end = attempt.finishedAt ? Date.parse(attempt.finishedAt) : now;
@@ -78,8 +89,8 @@ function History({ event, now }: { event: WebhookEvent; now: number }) {
             <tr>
               <th>#</th>
               <th>Worker</th>
-              <th>Started (UTC)</th>
-              <th>Finished (UTC)</th>
+              <th>Started (IST)</th>
+              <th>Finished (IST)</th>
               <th>Took</th>
               <th>Result</th>
               <th>Error</th>
@@ -104,7 +115,7 @@ function History({ event, now }: { event: WebhookEvent; now: number }) {
       )}
       <p className="meta">
         {event.processedOrder
-          ? `processed_orders: order ${event.processedOrder.orderId} at ${time(event.processedOrder.processedAt)} UTC`
+          ? `processed_orders: order ${event.processedOrder.orderId} at ${time(event.processedOrder.processedAt)} IST`
           : 'processed_orders: no row'}
       </p>
       <pre>{JSON.stringify(event.payload, null, 2)}</pre>
@@ -222,7 +233,7 @@ export default async function OperationsPage({ searchParams }: { searchParams: P
               <th>State</th>
               <th>Attempts</th>
               <th>Last error</th>
-              <th>Received (UTC)</th>
+              <th>Received (IST)</th>
               <th></th>
             </tr>
           </thead>
