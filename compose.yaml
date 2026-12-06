@@ -1,10 +1,36 @@
-x-app: &app
-  build: .
-  image: surpluss-webhooks:local
+# docker compose up
+#
+#   http://localhost:3000   operations page (Next.js)
+#   http://localhost:4000   API (NestJS):  POST /webhooks
+#
+# Starts PostgreSQL, applies the schema, then runs the API, two workers and
+# the frontend. The fixed project name keeps container names predictable:
+# webhook-relay-worker-a-1 and webhook-relay-worker-b-1.
+name: webhook-relay
+
+x-backend: &backend
+  build: ./backend
+  image: webhook-relay-backend
   init: true
-  environment: &env
+  # Brings a process back if it exits on its own. A container stopped by hand
+  # (docker kill, docker stop) stays down, so a killed worker does not return
+  # in the middle of the crash-recovery demonstration.
+  restart: unless-stopped
+  environment: &backend-env
     DATABASE_URL: postgres://webhooks:webhooks@db:5432/webhooks
-    MAX_ATTEMPTS: ${MAX_ATTEMPTS:-4}
+    # Failed attempts allowed per retry budget, the first attempt included.
+    # A crash or a clean shutdown in the middle of an attempt is not charged.
+    MAX_ATTEMPTS: ${MAX_ATTEMPTS:-5}
+    # Events one worker processes at the same time.
+    WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-5}
+    # Events a worker claims per poll; 1 shares small batches between the workers.
+    CLAIM_BATCH_SIZE: ${CLAIM_BATCH_SIZE:-1}
+    # A claim is valid this long without a heartbeat; a dead worker's event is recovered after it.
+    LEASE_MS: ${LEASE_MS:-15000}
+    HEARTBEAT_MS: ${HEARTBEAT_MS:-5000}
+    # Retry delay: BACKOFF_BASE_MS, doubling per failure, capped at BACKOFF_MAX_MS.
+    BACKOFF_BASE_MS: ${BACKOFF_BASE_MS:-1000}
+    BACKOFF_MAX_MS: ${BACKOFF_MAX_MS:-60000}
   depends_on:
     migrate:
       condition: service_completed_successfully
@@ -17,39 +43,94 @@ services:
       POSTGRES_PASSWORD: webhooks
       POSTGRES_DB: webhooks
     volumes:
-      - orders:/var/lib/postgresql/data
+      - pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U webhooks"]
+      test: ["CMD-SHELL", "pg_isready -U webhooks -d webhooks"]
       interval: 2s
       timeout: 3s
       retries: 30
+
+  # One-shot: brings the schema up to date, then exits.
   migrate:
-    <<: *app
-    command: ["npm","run","migrate"]
+    <<: *backend
+    restart: "no"
+    command: ["node", "dist/migrate.main.js"]
     depends_on:
       db:
         condition: service_healthy
+
   api:
-    <<: *app
-    command: ["npm","run","api"]
-    ports: ["4000:4000"]
+    <<: *backend
+    command: ["node", "dist/main.js"]
+    ports:
+      - "4000:4000"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:4000/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  # Two independent worker processes. The hostname is the base of the worker id
+  # recorded on every attempt, plus a random suffix per process start
+  # (worker-a#3f9c), so a restarted worker is told apart from the one that died.
+  #
+  #   docker kill webhook-relay-worker-a-1    a crash: its leases expire, the other worker recovers its events
+  #   docker compose stop worker-a            a clean stop: it hands its events straight back
+  #
+  # init: true (above) matters for the second: it forwards SIGTERM to Node,
+  # which would otherwise ignore it as PID 1 and be killed after 10 s instead.
   worker-a:
-    <<: *app
-    command: ["npm","run","worker"]
-    environment:
-      <<: *env
-      WORKER_ID: worker-a
+    <<: *backend
+    command: ["node", "dist/worker.main.js"]
+    hostname: worker-a
+
   worker-b:
-    <<: *app
-    command: ["npm","run","worker"]
-    environment:
-      <<: *env
-      WORKER_ID: worker-b
+    <<: *backend
+    command: ["node", "dist/worker.main.js"]
+    hostname: worker-b
+
   web:
-    <<: *app
-    command: ["npm","run","web"]
+    build: ./frontend
+    image: webhook-relay-frontend
+    init: true
+    restart: unless-stopped
     environment:
       API_URL: http://api:4000
-    ports: ["3000:3000"]
+    ports:
+      - "3000:3000"
+    depends_on:
+      api:
+        condition: service_healthy
+
+  # --- Tools: not started by "docker compose up" -------------------------
+  # docker compose run --rm demo <scenario>
+  demo:
+    <<: *backend
+    profiles: ["tools"]
+    restart: "no"
+    entrypoint: ["node", "dist/cli/demo.js"]
+    environment:
+      <<: *backend-env
+      API_URL: http://api:4000
+    depends_on:
+      api:
+        condition: service_healthy
+
+  # docker compose run --rm tests
+  tests:
+    profiles: ["tools"]
+    build:
+      context: ./backend
+      target: build
+    image: webhook-relay-backend-tests
+    init: true
+    command: ["npm", "test"]
+    environment:
+      # The suite creates (and drops) its own throwaway databases on this server.
+      DATABASE_URL: postgres://webhooks:webhooks@db:5432/webhooks
+    depends_on:
+      db:
+        condition: service_healthy
+
 volumes:
-  orders:
+  pgdata:
